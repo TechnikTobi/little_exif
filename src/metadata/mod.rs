@@ -304,8 +304,20 @@ Metadata
         // Decode all the IFDs
         let mut ifds = Vec::new();
         let mut generic_ifd_nr = 0;
+        let mut visited_offsets = std::collections::HashSet::new();
         while let Some(ifd_offset) = ifd_offset_option
         {
+            // A link that leads back to an IFD already read would be followed
+            // for ever, and so would a chain longer than any file has
+            if !visited_offsets.insert(ifd_offset)
+            {
+                return io_error!(Other, "The chain of IFDs links back to an IFD that was already read!");
+            }
+            if generic_ifd_nr >= MAX_GENERIC_IFDS
+            {
+                return io_error!(Other, "The chain of IFDs is too long!");
+            }
+
             data_cursor.set_position(data_start_position);
             data_cursor.seek(std::io::SeekFrom::Current(ifd_offset as i64))?;
 
@@ -343,6 +355,10 @@ Metadata
 }
 
 
+/// The most IFDs in the chain that starts at IFD0 (one per page of a
+/// multi-page TIFF) that are decoded
+const MAX_GENERIC_IFDS: u32 = 4096;
+
 #[cfg(test)]
 mod tests 
 {
@@ -350,6 +366,57 @@ mod tests
     use std::io::Cursor;
 
 use super::Metadata;
+
+    /// A little endian TIFF header followed by IFDs that hold no tags, the one
+    /// at index `i` linking to the IFD at index `next[i]` (or to none)
+    fn tiff_of_empty_ifds(next: &[Option<usize>]) -> Vec<u8>
+    {
+        // An empty IFD is 2 bytes for the entry count and 4 for the link
+        let offset_of = |i: usize| 8 + 6 * i as u32;
+        let mut data = vec![0x49, 0x49, 0x2a, 0x00];
+        data.extend_from_slice(&offset_of(0).to_le_bytes());
+        for link in next
+        {
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&link.map_or(0, offset_of).to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn
+    decode_stops_at_an_ifd_that_links_to_itself()
+    {
+        let data = tiff_of_empty_ifds(&[Some(0)]);
+        assert!(Metadata::decode(&mut Cursor::new(&data)).is_err());
+    }
+
+    #[test]
+    fn
+    decode_stops_at_a_chain_that_links_back()
+    {
+        let data = tiff_of_empty_ifds(&[Some(1), Some(2), Some(0)]);
+        assert!(Metadata::decode(&mut Cursor::new(&data)).is_err());
+    }
+
+    #[test]
+    fn
+    decode_stops_at_a_chain_that_is_far_too_long()
+    {
+        let count = super::MAX_GENERIC_IFDS as usize + 10;
+        let next: Vec<Option<usize>> = (0..count).map(|i| (i + 1 < count).then_some(i + 1)).collect();
+        let data = tiff_of_empty_ifds(&next);
+        assert!(Metadata::decode(&mut Cursor::new(&data)).is_err());
+    }
+
+    #[test]
+    fn
+    decode_reads_a_chain_of_ifds_that_ends()
+    {
+        let data = tiff_of_empty_ifds(&[Some(1), Some(2), None]);
+        let (_, ifds) = Metadata::decode(&mut Cursor::new(&data)).unwrap();
+        assert_eq!(ifds.len(), 3);
+    }
 
     #[test]
     fn
